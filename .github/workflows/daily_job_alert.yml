@@ -4,10 +4,11 @@ on:
   schedule:
     # Runs at 02:30 UTC every day = 08:00 AM IST
     - cron: "30 2 * * *"
+  # Allows you to trigger a test run manually from the GitHub Actions tab
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write  # Needed to commit updated seen_jobs.json back to the repo
 
 jobs:
   scrape-and-alert:
@@ -31,6 +32,14 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python job_scraper.py
+
+      - name: Upload table image artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobs-table-image
+          path: jobs_table.png
+          if-no-files-found: ignore
 
       - name: Save seen_jobs.json history
         run: |
