@@ -96,27 +96,24 @@ def fetch_soup(url: str) -> BeautifulSoup | None:
 
 def is_freejobalert_domain(url: str) -> bool:
     """Returns True only if the URL belongs to freejobalert.com or its subdomains."""
-    try:
-        host = urlparse(url).netloc.lower()
-        return host == "freejobalert.com" or host.endswith(".freejobalert.com")
-    except Exception:
-        return False
+    hostname = (urlparse(url).hostname or "").lower()
+    return hostname == "freejobalert.com" or hostname.endswith(".freejobalert.com")
 
 
-def extract_fja_hosted_pdfs_text(detail_soup: BeautifulSoup, page_url: str) -> str:
+def extract_fja_hosted_pdfs(detail_soup: BeautifulSoup, page_url: str) -> str:
     """
-    Finds any PDF links hosted on freejobalert.com (e.g. img.freejobalert.com)
-    within the job post and extracts text from up to the first 6 pages.
+    Finds any PDF links hosted on freejobalert.com (e.g., img.freejobalert.com)
+    and extracts text from their first 6 pages. Ignores external .gov.in/.nic.in PDFs.
     """
-    fja_pdf_urls = []
+    pdf_urls = []
     for a in detail_soup.find_all("a", href=True):
         href = urljoin(page_url, a["href"].strip())
         if href.lower().endswith(".pdf") and is_freejobalert_domain(href):
-            if href not in fja_pdf_urls:
-                fja_pdf_urls.append(href)
+            if href not in pdf_urls:
+                pdf_urls.append(href)
 
     extracted_chunks = []
-    for pdf_url in fja_pdf_urls[:2]:  # Cap at 2 PDFs per post to keep runtime fast
+    for pdf_url in pdf_urls[:2]:  # Cap at 2 FJA-hosted PDFs per post
         try:
             resp = requests.get(pdf_url, headers=HEADERS, timeout=25)
             resp.raise_for_status()
@@ -127,7 +124,7 @@ def extract_fja_hosted_pdfs_text(detail_soup: BeautifulSoup, page_url: str) -> s
                     extracted_chunks.append(txt)
             print(f"[OK] Parsed FreeJobAlert PDF: {pdf_url}")
         except Exception as e:
-            print(f"[WARN] Could not parse FreeJobAlert PDF {pdf_url}: {e}")
+            print(f"[WARN] Could not read FreeJobAlert PDF {pdf_url}: {e}")
 
     return "\n".join(extracted_chunks)
 
@@ -135,10 +132,13 @@ def extract_fja_hosted_pdfs_text(detail_soup: BeautifulSoup, page_url: str) -> s
 def parse_fja_detail_page(detail_soup: BeautifulSoup, page_url: str) -> dict:
     """
     Extracts structured key-value rows from FreeJobAlert's HTML tables,
-    article text, and any PDFs hosted on freejobalert.com.
+    clean full article text, AND text from any FreeJobAlert-hosted PDFs.
     """
     article = detail_soup.find("article") or detail_soup.body
     html_text = article.get_text("\n", strip=True) if article else ""
+    fja_pdf_text = extract_fja_hosted_pdfs(detail_soup, page_url)
+
+    combined_text = f"{html_text}\n{fja_pdf_text}".strip()
 
     kv_fields = {}
     if article:
@@ -149,11 +149,8 @@ def parse_fja_detail_page(detail_soup: BeautifulSoup, page_url: str) -> dict:
                     key = cells[0].lower().strip(" :.-")
                     kv_fields[key] = cells[1]
 
-    fja_pdf_text = extract_fja_hosted_pdfs_text(detail_soup, page_url)
-    full_text = f"{html_text}\n{fja_pdf_text}".strip()
-
     return {
-        "full_text": full_text,
+        "full_text": combined_text,
         "kv_fields": kv_fields,
     }
 
@@ -197,4 +194,342 @@ def check_qualification(table_qual: str, parsed_page: dict) -> tuple[bool, str]:
     return False, ""
 
 
-def check_age_at_least
+def check_age_at_least_34(parsed_page: dict) -> bool:
+    """
+    Checks FreeJobAlert page + FJA-hosted PDF content to verify upper age limit >= 34 years.
+    """
+    full_text = parsed_page["full_text"]
+    kv_age = " ".join(v for k, v in parsed_page["kv_fields"].items() if "age" in k)
+
+    age_section_match = re.search(
+        r"(age\s*limit.*?)(?:application\s*fee|important\s*dates|vacancy\s*details|qualification|how\s*to\s*apply|$)",
+        full_text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    search_space = f"{kv_age}\n{age_section_match.group(1) if age_section_match else full_text}"
+
+    patterns = [
+        r"(?:maximum|upper|max)\s*age(?:\s*limit)?\s*[:\-–]?\s*(\d{2})\s*(?:years|yrs)?",
+        r"not\s*(?:exceeding|more\s*than|above)\s*(\d{2})\s*(?:years|yrs)",
+        r"\b\d{2}\s*(?:to|\-|–)\s*(\d{2})\s*(?:years|yrs)",
+        r"age\s*limit\s*[:\-–]?\s*(?:up\s*to\s*)?(\d{2})\s*(?:years|yrs)",
+        r"up\s*to\s*(\d{2})\s*(?:years|yrs)\s*(?:of\s*age)?",
+    ]
+
+    found_upper_ages = []
+    for pat in patterns:
+        for match in re.finditer(pat, search_space, re.IGNORECASE):
+            val = int(match.group(1))
+            if 21 <= val <= 65:
+                found_upper_ages.append(val)
+
+    if not found_upper_ages:
+        return False
+
+    return max(found_upper_ages) >= 34
+
+
+def extract_field_details(parsed_page: dict) -> tuple[str, str, str]:
+    """
+    Extracts from the FreeJobAlert page + FJA-hosted PDF:
+    1. Essential Certifications / Experience
+    2. Desirable Certifications / Qualifications
+    3. Place of Posting
+    """
+    full_text = parsed_page["full_text"]
+    kv_fields = parsed_page["kv_fields"]
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in full_text.splitlines() if ln.strip()]
+
+    # 1. Essential Certifications / Experience
+    essential_items = []
+    for k, v in kv_fields.items():
+        if "experience" in k and v.lower() not in ("nil", "no", "na", "n/a", "-"):
+            essential_items.append(v)
+
+    ess_pattern = re.compile(
+        r"(\d+\s*(?:\+|to|\-|–)?\s*\d*\s*(?:years?|yrs?)\s*(?:of\s*)?(?:post[\s\-]?qualification\s*)?(?:relevant\s*)?(?:work\s*)?experience|"
+        r"(?:essential|mandatory|minimum)\s*(?:experience|certification)s?\s*[:\-–]?\s*[^.;\n]{3,90}|"
+        r"experience\s*[:\-–]\s*[^.;\n]{3,90}|"
+        r"valid\s+(?:gate|net|nielit|ccc|ccna)\b[^.;\n]{0,60})",
+        re.IGNORECASE,
+    )
+    for ln in lines:
+        if len(ln) > 220:
+            continue
+        m = ess_pattern.search(ln)
+        if m:
+            snippet = m.group(0).strip(" .:-–")
+            if snippet.lower() not in [x.lower() for x in essential_items]:
+                essential_items.append(snippet)
+        if len(essential_items) >= 2:
+            break
+    essential_str = "; ".join(essential_items)[:130] if essential_items else "Nil / Freshers Eligible"
+
+    # 2. Desirable Certifications / Qualifications
+    desirable_items = []
+    for k, v in kv_fields.items():
+        if "desirable" in k or "preferred" in k:
+            desirable_items.append(v)
+
+    des_pattern = re.compile(
+        r"(?:desirable|desired|preferred)\s*(?:qualification|certification|experience|skills?)s?\s*[:\-–]?\s*([^;\n]{4,110})",
+        re.IGNORECASE,
+    )
+    for ln in lines:
+        if len(ln) > 240:
+            continue
+        m = des_pattern.search(ln)
+        if m:
+            snippet = m.group(1).strip(" .:-–")
+            if snippet and snippet.lower() not in [x.lower() for x in desirable_items]:
+                desirable_items.append(snippet)
+        if len(desirable_items) >= 2:
+            break
+    desirable_str = "; ".join(desirable_items)[:130] if desirable_items else "None Specified"
+
+    # 3. Place of Posting
+    posting_str = ""
+    for k, v in kv_fields.items():
+        if any(loc_k in k for loc_k in ["job location", "place of posting", "location", "state"]):
+            posting_str = v[:80]
+            break
+
+    if not posting_str:
+        post_pattern = re.compile(
+            r"(?:place\s*of\s*posting|job\s*location|work\s*location|posting\s*location|location)\s*[:\-–]\s*([^.;\n]{2,75})",
+            re.IGNORECASE,
+        )
+        for ln in lines:
+            if len(ln) > 180:
+                continue
+            m = post_pattern.search(ln)
+            if m:
+                candidate = m.group(1).strip(" .:-–")
+                if len(candidate) >= 2:
+                    posting_str = candidate[:80]
+                    break
+
+    if not posting_str:
+        posting_str = "Across India / Check Post"
+
+    return essential_str, desirable_str, posting_str
+
+
+def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    font_paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    for path in font_paths:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size=size)
+    return ImageFont.load_default()
+
+
+def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_width: int) -> list[str]:
+    words = text.split()
+    if not words:
+        return ["-"]
+    lines = []
+    current = words[0]
+    for word in words[1:]:
+        test_line = f"{current} {word}"
+        bbox = draw.textbbox((0, 0), test_line, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = test_line
+        else:
+            lines.append(current)
+            current = word
+    lines.append(current)
+    return lines
+
+
+def render_jobs_table_image(jobs: list[dict], output_path: str):
+    """Generates a single clean PNG image containing ONLY the requested 8-column table."""
+    headers = [
+        "S.No.",
+        "Job Name",
+        "Department",
+        "Last Date to Apply",
+        "Essential Qualification",
+        "Essential Certifications/Experience",
+        "Desirable Certifications/Qualifications",
+        "Place of Posting",
+    ]
+    col_widths = [70, 230, 220, 155, 260, 260, 250, 185]
+    total_width = sum(col_widths)
+
+    header_font = load_font(17, bold=True)
+    cell_font = load_font(15, bold=False)
+    sno_font = load_font(15, bold=True)
+
+    pad_x = 12
+    pad_y = 12
+    line_spacing = 5
+
+    dummy_img = Image.new("RGB", (total_width, 200), "white")
+    dummy_draw = ImageDraw.Draw(dummy_img)
+
+    wrapped_headers = [
+        wrap_text(dummy_draw, h, header_font, w - 2 * pad_x)
+        for h, w in zip(headers, col_widths)
+    ]
+    max_header_lines = max(len(lines) for lines in wrapped_headers)
+    header_height = max_header_lines * 22 + 2 * pad_y
+
+    rows_wrapped = []
+    row_heights = []
+    for idx, job in enumerate(jobs, 1):
+        row_values = [
+            str(idx),
+            job["Job Name"],
+            job["Department"],
+            job["Last Date to Apply"],
+            job["Essential Qualification"],
+            job["Essential Certifications/Experience"],
+            job["Desirable Certifications/Qualifications"],
+            job["Place of Posting"],
+        ]
+        wrapped_cells = [
+            wrap_text(dummy_draw, val, cell_font, w - 2 * pad_x)
+            for val, w in zip(row_values, col_widths)
+        ]
+        rows_wrapped.append(wrapped_cells)
+        max_lines = max(len(lines) for lines in wrapped_cells)
+        row_heights.append(max_lines * (19 + line_spacing) + 2 * pad_y)
+
+    total_height = header_height + sum(row_heights) + 2
+
+    img = Image.new("RGB", (total_width, total_height), "#FFFFFF")
+    draw = ImageDraw.Draw(img)
+
+    header_bg = "#1B365D"
+    border_color = "#CBD5E1"
+    x = 0
+    for w, lines in zip(col_widths, wrapped_headers):
+        draw.rectangle([x, 0, x + w, header_height], fill=header_bg, outline="#0F2342", width=1)
+        y_text = pad_y
+        for line in lines:
+            draw.text((x + pad_x, y_text), line, fill="#FFFFFF", font=header_font)
+            y_text += 22
+        x += w
+
+    y = header_height
+    for r_idx, (wrapped_cells, r_height) in enumerate(zip(rows_wrapped, row_heights)):
+        bg_color = "#FFFFFF" if r_idx % 2 == 0 else "#F8FAFC"
+        x = 0
+        for c_idx, (w, lines) in enumerate(zip(col_widths, wrapped_cells)):
+            draw.rectangle([x, y, x + w, y + r_height], fill=bg_color, outline=border_color, width=1)
+            y_text = y + pad_y
+            font_to_use = sno_font if c_idx == 0 else cell_font
+            for line in lines:
+                draw.text((x + pad_x, y_text), line, fill="#0F172A", font=font_to_use)
+                y_text += 19 + line_spacing
+            x += w
+        y += r_height
+
+    img.save(output_path, format="PNG")
+    print(f"[OK] Saved table image to {output_path} ({total_width}x{total_height})")
+
+
+def send_telegram_photo_only(image_path: str):
+    """Sends ONLY the single table image to Telegram without any text message."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[SKIP] Telegram secrets missing.")
+        return
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+    with open(image_path, "rb") as img_file:
+        resp = requests.post(
+            url,
+            data={"chat_id": TELEGRAM_CHAT_ID},
+            files={"photo": img_file},
+            timeout=30,
+        )
+
+    if resp.ok:
+        print("[OK] Single table image sent to Telegram.")
+    else:
+        print(f"[ERROR] Telegram sendPhoto failed: {resp.text}")
+
+
+def scrape_jobs():
+    now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    print(f"[{now_ist}] Checking FreeJobAlert...")
+
+    seen_urls = load_seen_urls()
+    soup = fetch_soup(BASE_URL)
+    if not soup:
+        return
+
+    matched_jobs = []
+    processed_this_run = set()
+
+    for table in soup.find_all("table"):
+        for row in table.find_all("tr"):
+            cols = [c.get_text(" ", strip=True) for c in row.find_all(["td", "th"])]
+            if len(cols) < 6:
+                continue
+
+            if "post date" in cols[0].lower() or "recruitment board" in cols[1].lower():
+                continue
+
+            post_date, department, post_name, table_qual, advt_no, last_date = cols[:6]
+
+            link_tag = row.find("a", href=True)
+            detail_url = urljoin(BASE_URL, link_tag["href"]) if link_tag else ""
+            if not detail_url or detail_url in processed_this_run:
+                continue
+            processed_this_run.add(detail_url)
+
+            if detail_url in seen_urls:
+                continue
+
+            if not any(kw in table_qual.lower() for kw in PREFILTER_KEYWORDS):
+                seen_urls.add(detail_url)
+                continue
+
+            time.sleep(0.6)
+            detail_soup = fetch_soup(detail_url)
+            if not detail_soup:
+                continue
+
+            seen_urls.add(detail_url)
+            parsed_page = parse_fja_detail_page(detail_soup, detail_url)
+
+            # 1. Check Qualification on FreeJobAlert page + FJA PDF
+            qual_ok, essential_qual = check_qualification(table_qual, parsed_page)
+            if not qual_ok:
+                continue
+
+            # 2. Check Upper Age Limit >= 34 on FreeJobAlert page + FJA PDF
+            if not check_age_at_least_34(parsed_page):
+                continue
+
+            # 3. Extract remaining columns
+            essential_certs_exp, desirable_certs_qual, place_of_posting = extract_field_details(parsed_page)
+
+            matched_jobs.append(
+                {
+                    "Job Name": post_name,
+                    "Department": department,
+                    "Last Date to Apply": last_date,
+                    "Essential Qualification": essential_qual,
+                    "Essential Certifications/Experience": essential_certs_exp,
+                    "Desirable Certifications/Qualifications": desirable_certs_qual,
+                    "Place of Posting": place_of_posting,
+                }
+            )
+
+    save_seen_urls(seen_urls)
+
+    if not matched_jobs:
+        print("No matching jobs found today. Nothing sent to Telegram.")
+        return
+
+    render_jobs_table_image(matched_jobs, OUTPUT_IMAGE)
+    send_telegram_photo_only(OUTPUT_IMAGE)
+
+
+if __name__ == "__main__":
+    scrape_jobs()
