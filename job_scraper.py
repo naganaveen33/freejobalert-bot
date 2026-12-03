@@ -181,11 +181,6 @@ def check_qualification(table_qual: str, parsed_page: dict) -> tuple[bool, str]:
 
 
 def check_age_at_least_34(parsed_page: dict) -> tuple[bool, str]:
-    """
-    Verifies upper age limit >= 34 years.
-    If FreeJobAlert's summary page omits age details completely, keeps the job
-    (marked as 'Check Notice') rather than dropping valid notifications.
-    """
     full_text = parsed_page["full_text"]
     kv_age = " ".join(v for k, v in parsed_page["kv_fields"].items() if "age" in k)
 
@@ -331,7 +326,7 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, m
 
 
 def render_jobs_table_image(jobs: list[dict], output_path: str):
-    """Generates a single clean PNG image containing ONLY the requested 8-column table."""
+    """Generates a high-resolution, ultra-crisp PNG table image."""
     headers = [
         "S.No.",
         "Job Name",
@@ -342,16 +337,17 @@ def render_jobs_table_image(jobs: list[dict], output_path: str):
         "Desirable Certifications/Qualifications",
         "Place of Posting",
     ]
-    col_widths = [70, 230, 220, 155, 260, 260, 250, 185]
+    # High-DPI column widths & fonts for crystal-clear readability
+    col_widths = [100, 340, 320, 220, 380, 380, 360, 260]
     total_width = sum(col_widths)
 
-    header_font = load_font(17, bold=True)
-    cell_font = load_font(15, bold=False)
-    sno_font = load_font(15, bold=True)
+    header_font = load_font(24, bold=True)
+    cell_font = load_font(21, bold=False)
+    sno_font = load_font(21, bold=True)
 
-    pad_x = 12
-    pad_y = 12
-    line_spacing = 5
+    pad_x = 18
+    pad_y = 18
+    line_spacing = 8
 
     dummy_img = Image.new("RGB", (total_width, 200), "white")
     dummy_draw = ImageDraw.Draw(dummy_img)
@@ -361,7 +357,7 @@ def render_jobs_table_image(jobs: list[dict], output_path: str):
         for h, w in zip(headers, col_widths)
     ]
     max_header_lines = max(len(lines) for lines in wrapped_headers)
-    header_height = max_header_lines * 22 + 2 * pad_y
+    header_height = max_header_lines * 32 + 2 * pad_y
 
     rows_wrapped = []
     row_heights = []
@@ -382,67 +378,64 @@ def render_jobs_table_image(jobs: list[dict], output_path: str):
         ]
         rows_wrapped.append(wrapped_cells)
         max_lines = max(len(lines) for lines in wrapped_cells)
-        row_heights.append(max_lines * (19 + line_spacing) + 2 * pad_y)
+        row_heights.append(max_lines * (28 + line_spacing) + 2 * pad_y)
 
-    total_height = header_height + sum(row_heights) + 2
+    total_height = header_height + sum(row_heights) + 4
 
     img = Image.new("RGB", (total_width, total_height), "#FFFFFF")
     draw = ImageDraw.Draw(img)
 
     header_bg = "#1B365D"
-    border_color = "#CBD5E1"
+    border_color = "#94A3B8"
     x = 0
     for w, lines in zip(col_widths, wrapped_headers):
-        draw.rectangle([x, 0, x + w, header_height], fill=header_bg, outline="#0F2342", width=1)
+        draw.rectangle([x, 0, x + w, header_height], fill=header_bg, outline="#0F2342", width=2)
         y_text = pad_y
         for line in lines:
             draw.text((x + pad_x, y_text), line, fill="#FFFFFF", font=header_font)
-            y_text += 22
+            y_text += 32
         x += w
 
     y = header_height
     for r_idx, (wrapped_cells, r_height) in enumerate(zip(rows_wrapped, row_heights)):
-        bg_color = "#FFFFFF" if r_idx % 2 == 0 else "#F8FAFC"
+        bg_color = "#FFFFFF" if r_idx % 2 == 0 else "#F1F5F9"
         x = 0
         for c_idx, (w, lines) in enumerate(zip(col_widths, wrapped_cells)):
-            draw.rectangle([x, y, x + w, y + r_height], fill=bg_color, outline=border_color, width=1)
+            draw.rectangle([x, y, x + w, y + r_height], fill=bg_color, outline=border_color, width=2)
             y_text = y + pad_y
             font_to_use = sno_font if c_idx == 0 else cell_font
             for line in lines:
                 draw.text((x + pad_x, y_text), line, fill="#0F172A", font=font_to_use)
-                y_text += 19 + line_spacing
+                y_text += 28 + line_spacing
             x += w
         y += r_height
 
-    # Ensure Telegram sendPhoto max dimension limit (width + height <= 10000) is never exceeded
-    if (total_width + total_height) > 9500:
-        scale = 9500 / (total_width + total_height)
-        new_size = (int(total_width * scale), int(total_height * scale))
-        img = img.resize(new_size, Image.Resampling.LANCZOS)
-
-    img.save(output_path, format="PNG")
-    print(f"[OK] Saved table image to {output_path} ({img.width}x{img.height})")
+    img.save(output_path, format="PNG", optimize=True)
+    print(f"[OK] Saved uncompressed high-res table image to {output_path} ({img.width}x{img.height})")
 
 
-def send_telegram_photo_only(image_path: str):
-    """Sends ONLY the single table image to Telegram without any text message."""
+def send_telegram_uncompressed_image(image_path: str):
+    """
+    Sends the PNG via Telegram's sendDocument endpoint so Telegram applies
+    ZERO JPEG compression and ZERO resolution downscaling.
+    """
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("[ERROR] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is empty in GitHub Secrets!")
         return
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
     with open(image_path, "rb") as img_file:
         resp = requests.post(
             url,
             data={"chat_id": TELEGRAM_CHAT_ID},
-            files={"photo": img_file},
+            files={"document": ("jobs_table.png", img_file, "image/png")},
             timeout=30,
         )
 
     if resp.ok:
-        print("[OK] Single table image sent to Telegram.")
+        print("[OK] Lossless uncompressed table image sent to Telegram.")
     else:
-        print(f"[ERROR] Telegram sendPhoto failed ({resp.status_code}): {resp.text}")
+        print(f"[ERROR] Telegram sendDocument failed ({resp.status_code}): {resp.text}")
 
 
 def scrape_jobs():
@@ -493,13 +486,11 @@ def scrape_jobs():
             seen_urls.add(detail_url)
             parsed_page = parse_fja_detail_page(detail_soup, detail_url)
 
-            # 1. Check Qualification
             qual_ok, essential_qual = check_qualification(table_qual, parsed_page)
             if not qual_ok:
                 print(f"  [SKIP-QUAL] {department} - {post_name} ({table_qual})")
                 continue
 
-            # 2. Check Age Limit >= 34
             age_ok, age_reason = check_age_at_least_34(parsed_page)
             if not age_ok:
                 print(f"  [SKIP-AGE] {department} - {post_name} ({age_reason})")
@@ -528,7 +519,7 @@ def scrape_jobs():
         return
 
     render_jobs_table_image(matched_jobs, OUTPUT_IMAGE)
-    send_telegram_photo_only(OUTPUT_IMAGE)
+    send_telegram_uncompressed_image(OUTPUT_IMAGE)
 
 
 if __name__ == "__main__":
