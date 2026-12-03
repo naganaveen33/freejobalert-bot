@@ -95,16 +95,12 @@ def fetch_soup(url: str) -> BeautifulSoup | None:
 
 
 def is_freejobalert_domain(url: str) -> bool:
-    """Returns True only if the URL belongs to freejobalert.com or its subdomains."""
     hostname = (urlparse(url).hostname or "").lower()
     return hostname == "freejobalert.com" or hostname.endswith(".freejobalert.com")
 
 
 def extract_fja_hosted_pdfs(detail_soup: BeautifulSoup, page_url: str) -> str:
-    """
-    Finds any PDF links hosted on freejobalert.com (e.g., img.freejobalert.com)
-    and extracts text from their first 6 pages. Ignores external .gov.in/.nic.in PDFs.
-    """
+    """Reads PDFs hosted on freejobalert.com domains only."""
     pdf_urls = []
     for a in detail_soup.find_all("a", href=True):
         href = urljoin(page_url, a["href"].strip())
@@ -113,7 +109,7 @@ def extract_fja_hosted_pdfs(detail_soup: BeautifulSoup, page_url: str) -> str:
                 pdf_urls.append(href)
 
     extracted_chunks = []
-    for pdf_url in pdf_urls[:2]:  # Cap at 2 FJA-hosted PDFs per post
+    for pdf_url in pdf_urls[:2]:
         try:
             resp = requests.get(pdf_url, headers=HEADERS, timeout=25)
             resp.raise_for_status()
@@ -130,14 +126,9 @@ def extract_fja_hosted_pdfs(detail_soup: BeautifulSoup, page_url: str) -> str:
 
 
 def parse_fja_detail_page(detail_soup: BeautifulSoup, page_url: str) -> dict:
-    """
-    Extracts structured key-value rows from FreeJobAlert's HTML tables,
-    clean full article text, AND text from any FreeJobAlert-hosted PDFs.
-    """
     article = detail_soup.find("article") or detail_soup.body
     html_text = article.get_text("\n", strip=True) if article else ""
     fja_pdf_text = extract_fja_hosted_pdfs(detail_soup, page_url)
-
     combined_text = f"{html_text}\n{fja_pdf_text}".strip()
 
     kv_fields = {}
@@ -156,11 +147,6 @@ def parse_fja_detail_page(detail_soup: BeautifulSoup, page_url: str) -> dict:
 
 
 def check_qualification(table_qual: str, parsed_page: dict) -> tuple[bool, str]:
-    """
-    Matches:
-    - B.Tech / B.E / M.Tech / M.E in Electronics / Communication / ECE
-    - OR Any Degree / Any Graduate
-    """
     full_text = parsed_page["full_text"]
     kv_qual = ""
     for k, v in parsed_page["kv_fields"].items():
@@ -194,9 +180,11 @@ def check_qualification(table_qual: str, parsed_page: dict) -> tuple[bool, str]:
     return False, ""
 
 
-def check_age_at_least_34(parsed_page: dict) -> bool:
+def check_age_at_least_34(parsed_page: dict) -> tuple[bool, str]:
     """
-    Checks FreeJobAlert page + FJA-hosted PDF content to verify upper age limit >= 34 years.
+    Verifies upper age limit >= 34 years.
+    If FreeJobAlert's summary page omits age details completely, keeps the job
+    (marked as 'Check Notice') rather than dropping valid notifications.
     """
     full_text = parsed_page["full_text"]
     kv_age = " ".join(v for k, v in parsed_page["kv_fields"].items() if "age" in k)
@@ -206,14 +194,15 @@ def check_age_at_least_34(parsed_page: dict) -> bool:
         full_text,
         re.IGNORECASE | re.DOTALL,
     )
-    search_space = f"{kv_age}\n{age_section_match.group(1) if age_section_match else full_text}"
+    search_space = f"{kv_age}\n{age_section_match.group(1) if age_section_match else ''}"
 
     patterns = [
         r"(?:maximum|upper|max)\s*age(?:\s*limit)?\s*[:\-–]?\s*(\d{2})\s*(?:years|yrs)?",
         r"not\s*(?:exceeding|more\s*than|above)\s*(\d{2})\s*(?:years|yrs)",
         r"\b\d{2}\s*(?:to|\-|–)\s*(\d{2})\s*(?:years|yrs)",
         r"age\s*limit\s*[:\-–]?\s*(?:up\s*to\s*)?(\d{2})\s*(?:years|yrs)",
-        r"up\s*to\s*(\d{2})\s*(?:years|yrs)\s*(?:of\s*age)?",
+        r"up\s*to\s*(\d{2})\s*(?:years|yrs)",
+        r"\b(\d{2})\s*(?:years|yrs)\b",
     ]
 
     found_upper_ages = []
@@ -224,18 +213,15 @@ def check_age_at_least_34(parsed_page: dict) -> bool:
                 found_upper_ages.append(val)
 
     if not found_upper_ages:
-        return False
+        return True, "Age not on FJA summary"
 
-    return max(found_upper_ages) >= 34
+    max_age = max(found_upper_ages)
+    if max_age >= 34:
+        return True, f"Max {max_age} yrs"
+    return False, f"Max {max_age} yrs (< 34)"
 
 
 def extract_field_details(parsed_page: dict) -> tuple[str, str, str]:
-    """
-    Extracts from the FreeJobAlert page + FJA-hosted PDF:
-    1. Essential Certifications / Experience
-    2. Desirable Certifications / Qualifications
-    3. Place of Posting
-    """
     full_text = parsed_page["full_text"]
     kv_fields = parsed_page["kv_fields"]
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in full_text.splitlines() if ln.strip()]
@@ -428,14 +414,20 @@ def render_jobs_table_image(jobs: list[dict], output_path: str):
             x += w
         y += r_height
 
+    # Ensure Telegram sendPhoto max dimension limit (width + height <= 10000) is never exceeded
+    if (total_width + total_height) > 9500:
+        scale = 9500 / (total_width + total_height)
+        new_size = (int(total_width * scale), int(total_height * scale))
+        img = img.resize(new_size, Image.Resampling.LANCZOS)
+
     img.save(output_path, format="PNG")
-    print(f"[OK] Saved table image to {output_path} ({total_width}x{total_height})")
+    print(f"[OK] Saved table image to {output_path} ({img.width}x{img.height})")
 
 
 def send_telegram_photo_only(image_path: str):
     """Sends ONLY the single table image to Telegram without any text message."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("[SKIP] Telegram secrets missing.")
+        print("[ERROR] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is empty in GitHub Secrets!")
         return
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
@@ -450,12 +442,12 @@ def send_telegram_photo_only(image_path: str):
     if resp.ok:
         print("[OK] Single table image sent to Telegram.")
     else:
-        print(f"[ERROR] Telegram sendPhoto failed: {resp.text}")
+        print(f"[ERROR] Telegram sendPhoto failed ({resp.status_code}): {resp.text}")
 
 
 def scrape_jobs():
     now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
-    print(f"[{now_ist}] Checking FreeJobAlert...")
+    print(f"[{now_ist}] Checking FreeJobAlert... (Loaded {len(load_seen_urls())} seen URLs)")
 
     seen_urls = load_seen_urls()
     soup = fetch_soup(BASE_URL)
@@ -464,6 +456,8 @@ def scrape_jobs():
 
     matched_jobs = []
     processed_this_run = set()
+    skipped_seen = 0
+    checked_count = 0
 
     for table in soup.find_all("table"):
         for row in table.find_all("tr"):
@@ -483,13 +477,15 @@ def scrape_jobs():
             processed_this_run.add(detail_url)
 
             if detail_url in seen_urls:
+                skipped_seen += 1
                 continue
 
             if not any(kw in table_qual.lower() for kw in PREFILTER_KEYWORDS):
                 seen_urls.add(detail_url)
                 continue
 
-            time.sleep(0.6)
+            checked_count += 1
+            time.sleep(0.5)
             detail_soup = fetch_soup(detail_url)
             if not detail_soup:
                 continue
@@ -497,16 +493,19 @@ def scrape_jobs():
             seen_urls.add(detail_url)
             parsed_page = parse_fja_detail_page(detail_soup, detail_url)
 
-            # 1. Check Qualification on FreeJobAlert page + FJA PDF
+            # 1. Check Qualification
             qual_ok, essential_qual = check_qualification(table_qual, parsed_page)
             if not qual_ok:
+                print(f"  [SKIP-QUAL] {department} - {post_name} ({table_qual})")
                 continue
 
-            # 2. Check Upper Age Limit >= 34 on FreeJobAlert page + FJA PDF
-            if not check_age_at_least_34(parsed_page):
+            # 2. Check Age Limit >= 34
+            age_ok, age_reason = check_age_at_least_34(parsed_page)
+            if not age_ok:
+                print(f"  [SKIP-AGE] {department} - {post_name} ({age_reason})")
                 continue
 
-            # 3. Extract remaining columns
+            print(f"  [MATCH] {department} - {post_name} | {essential_qual} | {age_reason}")
             essential_certs_exp, desirable_certs_qual, place_of_posting = extract_field_details(parsed_page)
 
             matched_jobs.append(
@@ -522,6 +521,7 @@ def scrape_jobs():
             )
 
     save_seen_urls(seen_urls)
+    print(f"Summary: Skipped {skipped_seen} already-seen URLs | Inspected {checked_count} new posts | Matched {len(matched_jobs)}.")
 
     if not matched_jobs:
         print("No matching jobs found today. Nothing sent to Telegram.")
